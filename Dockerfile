@@ -117,6 +117,13 @@ RUN cat /tmp/sonido-v7/sonido-v7-part*.b64 | base64 -d > /tmp/sonido-v7.tar.xz \
 # Corazon v5 only: production entrypoints and other integrations remain unchanged.
 RUN echo "e6d20eb44a867771606412f81adfbf22f15ef9a494b0e908e2fa9ae22bfb698e  /app/webapp.py" | sha256sum -c -
 COPY corazon_v5/ /app/
+
+# Approved Ganar de mano release payload only; rebuild the checked webapp bytes.
+COPY ganar-webapp.gz.b64.00 ganar-webapp.gz.b64.01 ganar-webapp.gz.b64.02 ganar-webapp.gz.b64.03 ganar-webapp.gz.b64.04 ganar-webapp.gz.b64.05 ganar-webapp.gz.b64.06 /tmp/ganar-webapp/
+RUN cat /tmp/ganar-webapp/ganar-webapp.gz.b64.* | base64 -d > /tmp/webapp.py.gz \
+    && echo "11a9abbde8781181c1fcd955211af46d5c37ea5a29a556b44c8b910c826b1add  /tmp/webapp.py.gz" | sha256sum -c - \
+    && python -c "import gzip,hashlib,pathlib; data=gzip.decompress(pathlib.Path('/tmp/webapp.py.gz').read_bytes()); assert hashlib.sha256(data).hexdigest()=='368fb2dacf9eb96a5f7699a324605848bc4eae053a40711a47a9abcd3f54fd49'; pathlib.Path('/app/webapp.py').write_bytes(data)" \
+    && rm -rf /tmp/ganar-webapp /tmp/webapp.py.gz
 RUN python -m compileall -q /app
 
 # Mount reviewed Colina separately; preserve all existing production integrations.

@@ -16,6 +16,7 @@ class Room:
   self.mode=mode; self.clock=clock; self.rng=rng or random.SystemRandom(); self.bank=bank if bank is not None else BANK
   self.players={}; self.host=None; self.phase='lobby'; self.actor=None; self.q=None; self.options=[]; self.correct=None
   self.used=set(); self.token=0; self.remaining=30.; self.started=None; self.feedback=''; self.result=''; self.winner=None
+  self.steal_open=False; self.steal_claimant=None; self.steal_original=None; self.steal_remaining=None
   self.online=set(); self.version=0; self.turns=0
  def join(self,name,key=None):
   if isinstance(key,str) and key in self.players:
@@ -31,7 +32,7 @@ class Room:
   self.version+=1; return key
  def leave(self,key):
   self.online.discard(key)
-  if key==self.actor and self.phase=='question':self.pause(key,self.token)
+  if key==(self.steal_claimant or self.actor) and self.phase=='question':self.pause(key,self.token)
   self.version+=1
  def require(self,key,phase=None,actor=False):
   if key not in self.players:raise GameError('Asiento no válido.')
@@ -42,11 +43,19 @@ class Room:
   if key!=self.host:raise GameError('Solo quien creó la sala puede empezar.')
   if self.mode=='friends' and len(self.players)<2:raise GameError('Esperá al menos una amistad o creá una partida individual.')
   if self.online!=set(self.players):raise GameError('Falta alguien por conectarse. Esperá su regreso.')
+  if self.mode=='solo' and not any(p.get('bot') for p in self.players.values()):
+   for name in ('Cata','Nico','Luli'):
+    key='bot:'+name
+    self.players[key]={'name':name+' (bot)','lives':3,'badges':[],'correct':0,'bot':True}
+    self.online.add(key)
   self.actor=next(iter(self.players)); self.phase='spin'; self.feedback='';self.version+=1
  def tick(self):
   if self.phase!='question' or self.started is None:return False
   elapsed=max(0,self.clock()-self.started);self.remaining=max(0,self.remaining-elapsed);self.started=self.clock()
-  if self.remaining<=0:self.resolve(False,'Se terminó el tiempo activo.');return True
+  if self.remaining<=0:
+   if self.steal_claimant:self.resolve_steal(False,'Se terminó el tiempo activo.')
+   else:self.resolve(False,'Se terminó el tiempo activo.')
+   return True
   return False
  def spin(self,key,token):
   self.require(key,'spin',True)
@@ -58,27 +67,65 @@ class Room:
   pairs=list(enumerate(self.q['options']));self.rng.shuffle(pairs);self.options=[x[1] for x in pairs];self.correct=next(i for i,x in enumerate(pairs) if x[0]==self.q['correct'])
   self.remaining=30.;self.started=None;self.phase='question';self.token+=1;self.turns+=1;self.feedback='';self.version+=1
  def ready(self,key,token):
-  self.require(key,'question',True)
+  self.require(key,'question')
   if token!=self.token:raise GameError('La pregunta cambió.')
+  answerer=self.steal_claimant or self.actor
+  if key!=answerer:raise GameError('Esperá tu turno.')
   self.tick()
   if self.phase!='question':return
-  if self.started is None:self.started=self.clock();self.version+=1
+  if self.started is None:
+   if self.steal_claimant:self.remaining=30.
+   else:self.steal_open=True
+   self.started=self.clock();self.version+=1
  def pause(self,key,token):
   self.require(key)
   if token!=self.token:raise GameError('La pregunta cambió.')
-  if self.actor!=key:raise GameError('Solo puede pausar quien responde.')
+  if (self.steal_claimant or self.actor)!=key:raise GameError('Solo puede pausar quien responde.')
   if self.phase!='question':return
   self.tick()
   if self.phase=='question':self.started=None;self.version+=1
+ def claim(self,key,token):
+  self.require(key,'question')
+  if token!=self.token:raise GameError('Esa pregunta ya cambió.')
+  if key==self.actor:raise GameError('Esta pregunta ya es tuya.')
+  if self.steal_claimant or not self.steal_open:raise GameError('Ganar de mano todavía no está abierto.')
+  if self.players[key]['lives']<2:raise GameError('Necesitás al menos dos vidas para arriesgar una.')
+  self.tick()
+  if self.phase!='question':return
+  self.steal_open=False;self.steal_claimant=key;self.steal_original=self.actor;self.steal_remaining=self.remaining
+  self.started=None;self.feedback='¡Te la ganó de mano '+self.players[key]['name']+'! Tocá Listo para responder con un reloj nuevo.';self.version+=1
  def answer(self,key,token,choice):
-  self.require(key,'question',True)
+  self.require(key,'question')
+  answerer=self.steal_claimant or self.actor
+  if key!=answerer:raise GameError('Esperá tu turno.')
   if token!=self.token:raise GameError('Esa pregunta ya cambió.')
   if type(choice)!=int or not 0<=choice<4:raise GameError('Elegí una de las cuatro opciones.')
   # Read first, then explicitly run the active clock before committing an answer.
   if self.started is None:raise GameError('Leé tranquilo. Después tocá Listo y respondé.')
   self.tick()
   if self.phase!='question':return
-  self.resolve(choice==self.correct,'Respuesta correcta.' if choice==self.correct else 'Esa no era la respuesta.')
+  if self.steal_claimant:
+   self.resolve_steal(choice==self.correct,'Respuesta correcta. ¡Te la ganaste de mano!' if choice==self.correct else 'No la ganaste de mano.')
+  else:self.resolve(choice==self.correct,'Respuesta correcta.' if choice==self.correct else 'Esa no era la respuesta.')
+ def resolve_steal(self,ok,prefix):
+  claimant=self.steal_claimant
+  if claimant is None:return
+  p=self.players[claimant];self.started=None
+  if ok:
+   p['correct']+=1
+   if self.q['category'] not in p['badges']:p['badges'].append(self.q['category'])
+   self.actor=claimant
+   self.feedback=prefix+' La respuesta es: '+self.options[self.correct]+'. '+self.q['explanation']
+   self.steal_claimant=None;self.steal_original=None;self.steal_remaining=None;self.steal_open=False
+   self.phase='feedback';self.version+=1
+   if len(p['badges'])==7:self.finish(claimant,'consiguió las siete insignias')
+   return
+  p['lives']=max(1,p['lives']-1)
+  original=self.steal_original
+  self.actor=original;self.remaining=self.steal_remaining or self.remaining
+  self.feedback=prefix+' '+p['name']+' pierde una vida. '+self.players[original]['name']+' sigue con la pregunta y su tiempo guardado.'
+  self.steal_claimant=None;self.steal_original=None;self.steal_remaining=None;self.steal_open=False
+  self.phase='question';self.version+=1
  def resolve(self,ok,prefix):
   self.started=None; p=self.players[self.actor]
   if ok:
@@ -102,7 +149,8 @@ class Room:
   for i in range(1,len(seats)+1):
    candidate=seats[(start+i)%len(seats)]
    if self.players[candidate]['lives']>0:self.actor=candidate;break
-  self.q=None;self.options=[];self.correct=None;self.phase='spin';self.token+=1;self.feedback='';self.version+=1
+  self.q=None;self.options=[];self.correct=None;self.phase='spin';self.token+=1;self.feedback=''
+  self.steal_open=False;self.steal_claimant=None;self.steal_original=None;self.steal_remaining=None;self.version+=1
  def view(self,key):
   self.require(key);self.tick()
   question=None
@@ -111,4 +159,6 @@ class Room:
    if self.phase in ('feedback','finished'):question.update(correct=self.correct,explanation=self.q['explanation'],source=self.q['source'],source_label=self.q['source_label'])
   return {'mode':self.mode,'phase':self.phase,'token':self.token,'version':self.version,'turn':self.turns,'me':key,'host':key==self.host,'my_turn':key==self.actor,'actor':self.players[self.actor]['name'] if self.actor else None,
    'players':[{'name':p['name'],'lives':p['lives'],'badges':p['badges'],'correct':p['correct'],'online':k in self.online,'is_me':k==key}for k,p in self.players.items()],
-   'question':question,'remaining':round(self.remaining,1),'running':self.started is not None,'feedback':self.feedback,'result':self.result,'winner':self.players[self.winner]['name'] if self.winner else None,'categories':CATEGORIES,'bank_size':len(self.bank),'used':len(self.used)}
+   'question':question,'remaining':round(self.remaining,1),'running':self.started is not None,
+   'ganar_mano':{'open':self.steal_open and not self.steal_claimant,'claimant':self.players[self.steal_claimant]['name'] if self.steal_claimant else None,'claimant_is_me':key==self.steal_claimant},
+   'feedback':self.feedback,'result':self.result,'winner':self.players[self.winner]['name'] if self.winner else None,'categories':CATEGORIES,'bank_size':len(self.bank),'used':len(self.used)}
